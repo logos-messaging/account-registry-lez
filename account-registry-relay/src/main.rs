@@ -3,7 +3,7 @@
 
 use std::{path::PathBuf, process::ExitCode, sync::Arc, sync::mpsc, thread};
 
-use account_registry_client::{AccountId, PublicAccountSecret, Registry, signer_id};
+use account_registry_client::{AccountId, PublicAccountSecret, Registry, Zone, signer_id};
 use account_registry_relay::{
     auth::{Auth, Open, Scheme, SharedToken},
     ledger::Ledger,
@@ -27,6 +27,11 @@ struct Args {
     /// The registry's program account, base58.
     #[arg(long, env = "ACCOUNT_REGISTRY_PROGRAM")]
     program: AccountId,
+
+    /// The zone the sequencer must be on, 64 hex characters, as its `getZoneId` answers. The
+    /// relay signs for no other. Unset, the sequencer's zone is trusted.
+    #[arg(long, env = "ZONE_ID")]
+    zone: Option<Zone>,
 
     /// Take submissions over libp2p on this address, as Logos Core's libp2p_module sends them.
     /// The relay's peer id is printed on start.
@@ -102,6 +107,10 @@ fn run(args: Args) -> Result<(), String> {
     let registry = Registry::connect(&args.sequencer, args.program)
         .map_err(|error| error.to_string())?
         .with_payer(payer);
+    let registry = match args.zone {
+        Some(zone) => registry.with_zone(zone),
+        None => registry,
+    };
     let auth = Auth::new(vec![scheme(args.auth)?]);
     let ledger = Ledger::open(&args.state).map_err(|error| error.to_string())?;
     let policy = Policy {

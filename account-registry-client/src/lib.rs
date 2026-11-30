@@ -13,6 +13,8 @@
 
 use std::{
     collections::BTreeMap,
+    fmt,
+    str::FromStr,
     thread,
     time::{Duration, Instant},
 };
@@ -60,7 +62,31 @@ pub struct Registry {
     rpc: Sequencer,
     program: AccountId,
     payer: Option<PublicAccountSecret>,
+    zone: Option<Zone>,
 }
+
+/// The chain a signature is bound to, as the sequencer's `getZoneId` names it: 64 hex characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Zone([u8; 32]);
+
+impl FromStr for Zone {
+    type Err = hex::FromHexError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let mut zone = [0; 32];
+        hex::decode_to_slice(s, &mut zone)?;
+        Ok(Self(zone))
+    }
+}
+
+impl fmt::Display for Zone {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&hex::encode(self.0))
+    }
+}
+
+/// A transaction signed for the sequencer's zone, for [`Registry::submit`].
+pub struct Signed(LeeTransaction);
 
 impl Registry {
     /// Connects to a sequencer, e.g. `http://localhost:3040`, for the registry whose program
@@ -71,7 +97,16 @@ impl Registry {
             rpc: Sequencer::new(url.into()),
             program,
             payer: None,
+            zone: None,
         })
+    }
+
+    /// Signs for `zone` only, and refuses to sign while the sequencer reports another. Without
+    /// it the sequencer's zone is trusted.
+    #[must_use]
+    pub const fn with_zone(mut self, zone: Zone) -> Self {
+        self.zone = Some(zone);
+        self
     }
 
     /// Pays the fees of every write with `payer`, a funded LEE public account.
@@ -121,13 +156,24 @@ impl Registry {
     /// Sends `prepared`, paid by the configured payer, and returns the transaction's hash once
     /// the sequencer accepts it. [`Registry::await_append`] then waits for it to land.
     pub fn send_append(&self, prepared: &PreparedAppend) -> Result<String, LezAccountRegError> {
-        self.send(
+        self.submit(&self.sign_append(prepared)?)
+    }
+
+    /// Signs `prepared` as the configured payer, without sending it. Everything that can fail
+    /// before a transaction pays fails here.
+    pub fn sign_append(&self, prepared: &PreparedAppend) -> Result<Signed, LezAccountRegError> {
+        self.sign(
             prepared.actor(),
             &[],
             vec![prepared.evidence()],
             &prepared.instruction,
             prepared.gas_limit,
         )
+    }
+
+    /// Sends `signed` and returns the transaction's hash once the sequencer accepts it.
+    pub fn submit(&self, signed: &Signed) -> Result<String, LezAccountRegError> {
+        self.rpc.send_transaction(&signed.0)
     }
 
     /// The write that takes the log on chain to `log`, for a caller that submits it itself, e.g.
@@ -190,7 +236,8 @@ impl Registry {
     }
 
     /// Sends `message` to the actor `to`, signed by `signers` and paid by the configured payer,
-    /// each with its key at its current nonce, reserving `gas_limit` execution gas. `to` is
+    /// each with its key at its current nonce and for the sequencer's zone, reserving `gas_limit`
+    /// execution gas. `to` is
     /// authorized only if its own account is one of the signers. `evidence` must derive `to`'s
     /// account if it does not exist yet and none of the signers holds it. Returns the
     /// transaction's hash once the sequencer accepts it, not once it is in a block.
@@ -202,6 +249,18 @@ impl Registry {
         message: impl BorshSerialize,
         gas_limit: u64,
     ) -> Result<String, LezAccountRegError> {
+        self.submit(&self.sign(to, signers, evidence, message, gas_limit)?)
+    }
+
+    /// Builds and signs what [`Registry::send`] sends, without sending it.
+    pub fn sign(
+        &self,
+        to: Actor,
+        signers: &[&PublicAccountSecret],
+        evidence: Vec<PublicAccountEvidence>,
+        message: impl BorshSerialize,
+        gas_limit: u64,
+    ) -> Result<Signed, LezAccountRegError> {
         let payer = self.payer.as_ref().ok_or(LezAccountRegError::NoPayer)?;
         let mut keys = signers.to_vec();
         if !keys.iter().any(|key| signer_id(key) == signer_id(payer)) {
@@ -235,9 +294,20 @@ impl Registry {
             })
             .collect();
         let message = Message::new(to, message, [(to, authority)], nonces, Some(fee), evidence);
-        let witnesses = WitnessSet::sign(&message, &witnesses);
+        let witnesses = WitnessSet::sign(&message, &self.zone()?.0, &witnesses);
         let tx = PublicTransaction::new(message, witnesses);
-        self.rpc.send_transaction(&LeeTransaction::Public(tx))
+        Ok(Signed(LeeTransaction::Public(tx)))
+    }
+
+    /// The sequencer's zone, which must be the one set with [`Registry::with_zone`], if any.
+    fn zone(&self) -> Result<Zone, LezAccountRegError> {
+        let found = self.rpc.get_zone_id()?;
+        match self.zone {
+            Some(expected) if expected != found => {
+                Err(LezAccountRegError::WrongZone { expected, found })
+            }
+            _ => Ok(found),
+        }
     }
 }
 
@@ -497,6 +567,20 @@ mod tests {
         );
     }
 
+    /// A zone is the 64 hex characters `getZoneId` answers with, in either case, and nothing else.
+    #[test]
+    fn a_zone_is_64_hex_characters() {
+        let hex = "52a0e23142834d7fd34215a14622015982d3c0b2e5c0252a74addf9bb6671bcb";
+        let zone: Zone = hex.parse().unwrap();
+        assert_eq!(zone.to_string(), hex);
+        assert_eq!(hex.to_uppercase().parse::<Zone>().unwrap(), zone);
+
+        assert!(hex[..62].parse::<Zone>().is_err());
+        assert!(format!("{hex}00").parse::<Zone>().is_err());
+        assert!(format!("0x{hex}").parse::<Zone>().is_err());
+        assert!("".parse::<Zone>().is_err());
+    }
+
     /// Reading needs no payer, writing does.
     #[test]
     fn a_write_without_a_payer_is_refused() {
@@ -615,6 +699,7 @@ mod tests {
             message.clone(),
             WitnessSet::sign(
                 &message,
+                &[9; 32],
                 &[Signer::new(
                     &payer,
                     0_u128.into(),

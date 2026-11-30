@@ -1,5 +1,7 @@
 use account_log::AccountLogError;
 
+use crate::Zone;
+
 #[derive(Debug, thiserror::Error)]
 pub enum LezAccountRegError {
     #[error("invalid sequencer URL: {0}")]
@@ -20,6 +22,8 @@ pub enum LezAccountRegError {
     NotAnExtension,
     #[error("the log exceeds the registry's {0}-byte limit")]
     TooLarge(usize),
+    #[error("the sequencer is on zone {found}, not {expected}")]
+    WrongZone { expected: Zone, found: Zone },
     #[error("writing needs a fee payer; see Registry::with_payer")]
     NoPayer,
     #[error("another write landed first; fetch and rebuild the log")]

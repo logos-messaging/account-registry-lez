@@ -439,12 +439,14 @@ impl Relay {
         Refusal::new(Reason::AccountLimit, message)
     }
 
-    /// Sends `approved`, recording it first: a write that is sent pays even if it then fails.
+    /// Sends `approved`, recording it once it is signed and before it is sent: a write that is
+    /// sent pays even if it then fails.
     fn send(&mut self, approved: Approved) -> Result<InFlight, LezAccountRegError> {
         let before = self.registry.balance(self.payer)?;
         let prepared = self
             .registry
             .prepare_append(&approved.addr, &approved.log)?;
+        let signed = self.registry.sign_append(&prepared)?;
         let key = approved.addr.to_string();
         self.ledger
             .record(
@@ -453,7 +455,7 @@ impl Relay {
                 now(),
             )
             .map_err(|error| LezAccountRegError::Relay(error.to_string()))?;
-        if let Err(error) = self.registry.send_append(&prepared) {
+        if let Err(error) = self.registry.submit(&signed) {
             let cost = self.settle(before);
             self.metrics.spent(cost);
             return Err(error);

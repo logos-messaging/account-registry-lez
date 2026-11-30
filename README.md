@@ -1,12 +1,12 @@
 # account-registry
 
 [![CI](https://github.com/logos-messaging/account-registry-lez/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/logos-messaging/account-registry-lez/actions/workflows/ci.yml)
-[![LEZ v0.4.0](https://img.shields.io/badge/LEZ-v0.4.0-informational.svg)](https://github.com/logos-blockchain/logos-execution-zone/releases/tag/v0.4.0)
+[![LEZ v0.4.1](https://img.shields.io/badge/LEZ-v0.4.1-informational.svg)](https://github.com/logos-blockchain/logos-execution-zone/releases/tag/v0.4.1)
 ![review policy](https://img.shields.io/badge/Review_Policy-AI_Managed-orange)
 
 A [Logos Execution Zone](https://github.com/logos-blockchain/logos-execution-zone) (LEZ) program
 that stores [λAccountLogs](https://github.com/logos-messaging/libchat) on chain. Anyone
-holding an account's address can find its log and verify it. Built for LEZ v0.4.0, the
+holding an account's address can find its log and verify it. Built for LEZ v0.4.1, the
 version the public testnet moves to at the end of November 2026.
 
 ## Deployments
@@ -200,7 +200,8 @@ source and instance from variables, so it can be imported into another Grafana a
 ## Versions
 
 The version follows LEZ's: registry `0.3.x` is built for LEZ v0.3 and `0.4.x` for LEZ v0.4, and
-a build runs on no other LEZ version. `main` follows the newest LEZ version the registry is ported to;
+a build runs on no other LEZ version. Within v0.4, `0.4.0` runs on LEZ v0.4.0 only and `0.4.1`
+on LEZ v0.4.1, which binds signatures to the zone. `main` follows the newest LEZ version the registry is ported to;
 `release/v<minor>` branches carry fixes for a version a network still runs. Deployed commits are
 tagged `v<version>`.
 

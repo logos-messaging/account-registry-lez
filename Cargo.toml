@@ -12,7 +12,7 @@ members = [
 exclude = ["account-registry-lezprogram/methods/guest"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -25,10 +25,10 @@ account-registry-client = { path = "account-registry-client" }
 # One revision for every LEZ crate: the program, the client and the sequencer must agree on the
 # protocol. Bump them together, and with them the guest's `lee_core`
 # (account-registry-lezprogram/methods/guest/Cargo.toml).
-lee = { git = "https://github.com/logos-blockchain/logos-execution-zone", tag = "v0.4.0" }
-lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone", tag = "v0.4.0" }
-lez_common = { package = "common", git = "https://github.com/logos-blockchain/logos-execution-zone", tag = "v0.4.0" }
-program_loader_core = { git = "https://github.com/logos-blockchain/logos-execution-zone", tag = "v0.4.0" }
+lee = { git = "https://github.com/logos-blockchain/logos-execution-zone", tag = "v0.4.1" }
+lee_core = { git = "https://github.com/logos-blockchain/logos-execution-zone", tag = "v0.4.1" }
+lez_common = { package = "common", git = "https://github.com/logos-blockchain/logos-execution-zone", tag = "v0.4.1" }
+program_loader_core = { git = "https://github.com/logos-blockchain/logos-execution-zone", tag = "v0.4.1" }
 
 # The log format. The program links it, so the chain accepts exactly what readers accept.
 account-log = { git = "https://github.com/logos-messaging/libchat", rev = "80124073090287fedc4172a492f9447ffad1782f" }
@@ -38,7 +38,7 @@ logos-account = { package = "account", git = "https://github.com/logos-messaging
 base64 = "0.22.1"
 borsh = "1.5.7"
 clap = { version = "4.5", features = ["derive", "env"] }
-# The versions LEZ v0.4.0 resolves; the program loader accepts only its default kernel.
+# The versions LEZ v0.4.1 resolves; the program loader accepts only its default kernel.
 risc0-binfmt = "3.0.6"
 risc0-zkos-v1compat = "=2.2.3"
 risc0-build = "3.0.7"

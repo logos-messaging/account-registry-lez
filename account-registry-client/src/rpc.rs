@@ -10,10 +10,13 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use borsh::BorshSerialize;
 use lee::{Account, AccountId, PublicTransaction};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, Error as _},
+};
 use serde_json::{Value, json};
 
-use crate::LezAccountRegError;
+use crate::{LezAccountRegError, Zone};
 
 /// How long one request may take before it fails.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,6 +74,12 @@ impl Sequencer {
         tx: &LeeTransaction,
     ) -> Result<String, LezAccountRegError> {
         self.call("sendTransaction", (tx.to_base64(),))
+    }
+
+    /// The zone of the sequencer's head state, which every signature is bound to.
+    pub(crate) fn get_zone_id(&self) -> Result<Zone, LezAccountRegError> {
+        let hex: String = self.call("getZoneId", ())?;
+        Ok(hex.parse().map_err(serde_json::Error::custom)?)
     }
 
     /// The height of the latest block.

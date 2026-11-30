@@ -10,8 +10,8 @@ use std::{process::ExitCode, time::Duration};
 
 use account_log::{AccountAddr, AccountEntry, AccountLogDraft, EntryData, IndexedAccountEntry};
 use account_registry_client::{
-    AccountId, LezAccountRegError, PROGRAM_VERSION, PublicAccountSecret, Registry, initial_key,
-    signer_id,
+    AccountId, LezAccountRegError, PROGRAM_VERSION, PublicAccountSecret, Registry, Zone,
+    initial_key, signer_id,
 };
 use clap::{Parser, Subcommand};
 
@@ -38,6 +38,11 @@ struct Cli {
         default_value = "http://localhost:3040"
     )]
     sequencer: String,
+
+    /// The zone the sequencer must be on, 64 hex characters, as its `getZoneId` answers. Nothing
+    /// is signed for another. Unset, the sequencer's zone is trusted.
+    #[arg(long, global = true, env = "ZONE_ID")]
+    zone: Option<Zone>,
 
     #[command(subcommand)]
     command: Command,
@@ -174,6 +179,10 @@ fn run(cli: Cli) -> Result<(), Error> {
             let payer_id = signer_id(&payer);
             eprintln!("Deploying the registry at {program} on {url}");
             let registry = Registry::connect(&url, program)?.with_payer(payer);
+            let registry = match cli.zone {
+                Some(zone) => registry.with_zone(zone),
+                None => registry,
+            };
             deploy::deploy(&registry, &header, payer_id, Duration::from_secs(timeout))?;
             println!("Registry deployed at {program}");
         }
