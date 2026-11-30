@@ -77,7 +77,7 @@ fn append_tx(update: LogUpdate) -> PublicTransaction {
         None,
         vec![evidence],
     );
-    let witnesses = WitnessSet::sign(&message, &[]);
+    let witnesses = WitnessSet::sign(&message, &[0; 32], &[]);
     PublicTransaction::new(message, witnesses)
 }
 

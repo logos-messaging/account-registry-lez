@@ -190,7 +190,8 @@ impl Registry {
     }
 
     /// Sends `message` to the actor `to`, signed by `signers` and paid by the configured payer,
-    /// each with its key at its current nonce, reserving `gas_limit` execution gas. `to` is
+    /// each with its key at its current nonce and for the sequencer's zone, reserving `gas_limit`
+    /// execution gas. `to` is
     /// authorized only if its own account is one of the signers. `evidence` must derive `to`'s
     /// account if it does not exist yet and none of the signers holds it. Returns the
     /// transaction's hash once the sequencer accepts it, not once it is in a block.
@@ -235,7 +236,7 @@ impl Registry {
             })
             .collect();
         let message = Message::new(to, message, [(to, authority)], nonces, Some(fee), evidence);
-        let witnesses = WitnessSet::sign(&message, &witnesses);
+        let witnesses = WitnessSet::sign(&message, &self.rpc.get_zone_id()?, &witnesses);
         let tx = PublicTransaction::new(message, witnesses);
         self.rpc.send_transaction(&LeeTransaction::Public(tx))
     }
@@ -615,6 +616,7 @@ mod tests {
             message.clone(),
             WitnessSet::sign(
                 &message,
+                &[9; 32],
                 &[Signer::new(
                     &payer,
                     0_u128.into(),

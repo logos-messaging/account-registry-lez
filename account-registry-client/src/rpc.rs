@@ -10,7 +10,10 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use borsh::BorshSerialize;
 use lee::{Account, AccountId, PublicTransaction};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{
+    Deserialize, Serialize,
+    de::{DeserializeOwned, Error as _},
+};
 use serde_json::{Value, json};
 
 use crate::LezAccountRegError;
@@ -71,6 +74,14 @@ impl Sequencer {
         tx: &LeeTransaction,
     ) -> Result<String, LezAccountRegError> {
         self.call("sendTransaction", (tx.to_base64(),))
+    }
+
+    /// The zone of the sequencer's head state, which every signature is bound to.
+    pub(crate) fn get_zone_id(&self) -> Result<[u8; 32], LezAccountRegError> {
+        let hex: String = self.call("getZoneId", ())?;
+        let mut zone = [0; 32];
+        hex::decode_to_slice(&hex, &mut zone).map_err(serde_json::Error::custom)?;
+        Ok(zone)
     }
 
     /// The height of the latest block.
