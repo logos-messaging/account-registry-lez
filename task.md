@@ -73,7 +73,8 @@ The log format, its verification and the `AccountProvider` / `AccountPublisher` 
 - LEZ v0.4.1, the version the public testnet moves to, pinned by tag for every LEZ crate, the guest's included, and one logos-chat revision. Bump each set together.
 - The local sequencer (`./run-local-sequencer`) is built from the commit `Cargo.lock` resolves the LEZ tag to, never from a separate clone. Its genesis funds `LOCAL_PAYER_KEY`'s account, named there by its initial key, since no program can mint native balance once the chain runs.
 - A payer or program key is a LEZ public account secret: each nonce has its own Schnorr key derived from it, and the account ID commits to the nonce-0 key. The same 32 bytes named another account on v0.4.0-rc3, so a key funded or deployed under there holds nothing on v0.4.0.
-- From LEZ v0.4.1 a signature is bound to the zone, sha256 of the channel ID and the genesis hash. The client asks the sequencer for it (`getZoneId`) before signing each transaction, so it follows a chain that is recreated; a v0.4.0 build's transactions are refused.
+- From LEZ v0.4.1 a signature is bound to the zone, sha256 of the channel ID and the genesis hash. The client asks the sequencer for it (`getZoneId`) before signing each transaction, so it follows a chain that is recreated; a v0.4.0 build's transactions are refused. `ZONE_ID` (`Registry::with_zone`) pins the zone instead, for the relay and the CLI: a sequencer that reports another gets nothing signed.
+- The relay signs a write before it records it and sends it after, so a lookup that fails, the payer's nonce or the zone, spends none of an account's allowance.
 - The program ID is the header account the deployer chooses, and logs live at PDAs derived from it, so redeploying a new build under the same header keeps every log. The guest is its own workspace, so its `Cargo.lock` alone decides the image ID the header records.
 
 ### Releases

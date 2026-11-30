@@ -16,7 +16,7 @@ use serde::{
 };
 use serde_json::{Value, json};
 
-use crate::LezAccountRegError;
+use crate::{LezAccountRegError, Zone};
 
 /// How long one request may take before it fails.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -77,11 +77,9 @@ impl Sequencer {
     }
 
     /// The zone of the sequencer's head state, which every signature is bound to.
-    pub(crate) fn get_zone_id(&self) -> Result<[u8; 32], LezAccountRegError> {
+    pub(crate) fn get_zone_id(&self) -> Result<Zone, LezAccountRegError> {
         let hex: String = self.call("getZoneId", ())?;
-        let mut zone = [0; 32];
-        hex::decode_to_slice(&hex, &mut zone).map_err(serde_json::Error::custom)?;
-        Ok(zone)
+        Ok(hex.parse().map_err(serde_json::Error::custom)?)
     }
 
     /// The height of the latest block.
