@@ -61,6 +61,12 @@ impl Auth {
         Self(schemes)
     }
 
+    /// The kinds of credentials accepted, which the relay advertises.
+    #[must_use]
+    pub fn kinds(&self) -> Vec<&'static str> {
+        self.0.iter().map(|scheme| scheme.kind()).collect()
+    }
+
     /// The nullifier of `request`'s credentials, if they pass.
     pub fn verify(&self, request: &RelayRequest) -> Result<Option<String>, String> {
         let kind = request.auth.kind.as_str();
