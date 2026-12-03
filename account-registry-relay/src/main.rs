@@ -200,6 +200,11 @@ fn bootstrap_peers(addrs: &[libp2p::Multiaddr]) -> Result<Vec<discovery::Dial>, 
     for addr in addrs.iter().filter(|addr| !addr.is_empty()) {
         let (peer, addr) =
             discovery::peer_address(addr).map_err(|error| format!("--bootstrap: {error}"))?;
+        if !discovery::is_tcp(&addr) {
+            return Err(format!(
+                "--bootstrap: {addr} is not an IP or DNS address with a TCP port"
+            ));
+        }
         match peers.iter_mut().find(|(known, _)| *known == peer) {
             Some((_, known)) => known.push(addr),
             None => peers.push((peer, vec![addr])),

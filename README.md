@@ -176,8 +176,9 @@ peers are part of, the way RLN membership allocators do. The service is the rela
 credentials it takes, so a client that knows only its registry finds a relay for it:
 `libp2p_module`'s `discoLookup` returns the relays advertised, and
 `account_registry_client::relay::candidates` picks those for a registry out of them. The relay
-registers its advertisement with the DHT's registrars every 15 minutes, which is how long a
-registrar keeps one, and reports how many hold it as `account_relay_discovery_registrars`.
+keeps its advertisement registered with the DHT's registrars, which hold one for 15 minutes,
+and reports how many hold it as `account_relay_discovery_registrars`. A bootstrap peer may be
+given by DNS name.
 
 `--advertise-addr` gives the addresses clients reach the relay on; without it the relay advertises
 the public addresses it listens on, and in a container it has none. Discovery only finds a relay:

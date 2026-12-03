@@ -44,6 +44,10 @@ const REGISTRARS_PER_BUCKET: usize = 3;
 /// Registrars remembered at most; the rest of what registrars name is dropped.
 const MAX_REGISTRARS: usize = 128;
 const MAX_ADDRS_PER_PEER: usize = 4;
+/// The most registrars taken from one reply: nim-libp2p names 10.
+const MAX_NAMED_PER_REPLY: usize = 10;
+/// How long after a confirmation the next ticket is asked for.
+const RENEWAL_DELAY: Duration = Duration::from_secs(2);
 /// Tickets taken from one registrar in a row before the relay leaves it alone for a while.
 const MAX_WAITS: u32 = 8;
 const MIN_TICKET_WAIT: Duration = Duration::from_secs(1);
@@ -71,18 +75,23 @@ pub fn peer_address(addr: &Multiaddr) -> Result<(PeerId, Multiaddr), String> {
     }
 }
 
-/// Whether `addr` is a TCP address a stranger could dial: no loopback, private or link-local
-/// address.
+/// Whether `addr` is a TCP address at an IP a stranger could dial: no loopback, private or
+/// link-local address. A DNS name is not, since nothing says what it resolves to.
 #[must_use]
 pub fn is_public(addr: &Multiaddr) -> bool {
-    let mut parts = addr.iter();
-    let host = match parts.next() {
+    let host = match addr.iter().next() {
         Some(Protocol::Ip4(ip)) => public_v4(ip),
         Some(Protocol::Ip6(ip)) => public_v6(ip),
-        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)) => true,
         _ => false,
     };
     host && is_tcp(addr)
+}
+
+fn is_name(addr: &Multiaddr) -> bool {
+    matches!(
+        addr.iter().next(),
+        Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_))
+    )
 }
 
 /// Whether `addr` is an IP or DNS address with a TCP port and nothing after it, the only kind
@@ -110,15 +119,25 @@ const fn public_v4(ip: Ipv4Addr) -> bool {
         || ip.is_link_local()
         || ip.is_broadcast()
         || ip.is_multicast()
-        // 100.64.0.0/10, shared address space
-        || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64))
+        || ip.octets()[0] >= 240
+        // 100.64.0.0/10, 192.0.0.0/24 and 198.18.0.0/15
+        || (ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
+        || (ip.octets()[0] == 192 && ip.octets()[1] == 0 && ip.octets()[2] == 0)
+        || (ip.octets()[0] == 198 && ip.octets()[1] & 0xfe == 18))
 }
 
 const fn public_v6(ip: Ipv6Addr) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
         return public_v4(v4);
     }
-    !(ip.is_unspecified()
+    let segments = ip.segments();
+    // ::/96, 64:ff9b::/96 and 2002::/16 carry an IPv4 address
+    let embeds_v4 = matches!(
+        segments,
+        [0, 0, 0, 0, 0, 0, _, _] | [0x64, 0xff9b, 0, 0, 0, 0, _, _]
+    ) || segments[0] == 0x2002;
+    !(embeds_v4
+        || ip.is_unspecified()
         || ip.is_loopback()
         || ip.is_multicast()
         || ip.segments()[0] & 0xfe00 == 0xfc00
@@ -186,6 +205,8 @@ pub fn advertisement(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provider {
     pub peer: PeerId,
+    /// The record's sequence number: of two records by one peer, the higher is the newer.
+    pub seq_no: u64,
     pub addrs: Vec<Multiaddr>,
     /// The data of the service asked about.
     pub data: Vec<u8>,
@@ -202,12 +223,14 @@ pub fn provider(advert: &[u8], service: &str) -> Option<Provider> {
         .payload_and_signing_key(RECORD_DOMAIN.to_owned(), &RECORD_PAYLOAD_TYPE)
         .ok()?;
     let mut peer = None;
+    let mut seq_no = 0;
     let mut addrs = Vec::new();
     let mut data = None;
     let mut reader = BytesReader::from_bytes(record);
     while !reader.is_eof() {
         match reader.next_tag(record).ok()? {
             10 => peer = PeerId::from_bytes(reader.read_bytes(record).ok()?).ok(),
+            16 => seq_no = reader.read_uint64(record).ok()?,
             26 => {
                 let info = reader.read_bytes(record).ok()?;
                 if let Some(addr) = only_bytes(info, 1).and_then(|a| Multiaddr::try_from(a).ok()) {
@@ -226,6 +249,7 @@ pub fn provider(advert: &[u8], service: &str) -> Option<Provider> {
     let peer = peer.filter(|peer| *peer == key.to_peer_id())?;
     Some(Provider {
         peer,
+        seq_no,
         addrs,
         data: data?,
     })
@@ -383,10 +407,6 @@ enum State {
         until: Instant,
         ticket: Vec<u8>,
     },
-    /// Holds the advertisement.
-    Held {
-        until: Instant,
-    },
     Resting {
         until: Instant,
     },
@@ -396,6 +416,8 @@ struct Registrar {
     addrs: Vec<Multiaddr>,
     bucket: usize,
     state: State,
+    /// Until when it holds the advertisement.
+    held: Option<Instant>,
     ticket: Option<Vec<u8>>,
     waits: u32,
     failures: u32,
@@ -415,7 +437,8 @@ pub struct Advertiser {
 
 impl Advertiser {
     /// Advertises `advert`, an [`advertisement`] of `service` by `local`, to the DHT `bootstrap`
-    /// peers are on. Registrars at private addresses are taken only if a bootstrap peer is at
+    /// peers are on. A bootstrap peer is dialled where it is said to be. A registrar another
+    /// names is taken at IP addresses only, and at private ones only if a bootstrap peer is at
     /// one, as on a test network.
     #[must_use]
     pub fn new(local: PeerId, service: &str, advert: Vec<u8>, bootstrap: &[Dial]) -> Self {
@@ -424,9 +447,11 @@ impl Advertiser {
             key: service_key(service),
             advert,
             registrars: HashMap::new(),
-            private: bootstrap
-                .iter()
-                .any(|(_, addrs)| addrs.iter().any(|addr| !is_public(addr))),
+            private: bootstrap.iter().any(|(_, addrs)| {
+                addrs
+                    .iter()
+                    .any(|addr| is_tcp(addr) && !is_name(addr) && !is_public(addr))
+            }),
         };
         for (peer, addrs) in bootstrap {
             advertiser.learn(*peer, addrs, true);
@@ -435,15 +460,24 @@ impl Advertiser {
     }
 
     fn learn(&mut self, peer: PeerId, addrs: &[Multiaddr], bootstrap: bool) {
-        if peer == self.local
-            || self.registrars.contains_key(&peer)
-            || self.registrars.len() >= MAX_REGISTRARS
-        {
+        if peer == self.local || self.registrars.contains_key(&peer) {
             return;
+        }
+        if self.registrars.len() >= MAX_REGISTRARS {
+            let failing = self.registrars.iter().find_map(|(known, registrar)| {
+                let spare = !registrar.bootstrap && registrar.failures > 0;
+                (spare && registrar.held.is_none()).then_some(*known)
+            });
+            match failing {
+                Some(failing) => self.registrars.remove(&failing),
+                None => return,
+            };
         }
         let addrs: Vec<Multiaddr> = addrs
             .iter()
-            .filter(|addr| is_tcp(addr) && (self.private || is_public(addr)))
+            .filter(|addr| {
+                is_tcp(addr) && (bootstrap || is_public(addr) || (self.private && !is_name(addr)))
+            })
             .take(MAX_ADDRS_PER_PEER)
             .cloned()
             .collect();
@@ -467,6 +501,7 @@ impl Advertiser {
                 addrs,
                 bucket: shared.min(BUCKETS - 1),
                 state: State::Idle,
+                held: None,
                 ticket: None,
                 waits: 0,
                 failures: 0,
@@ -475,30 +510,39 @@ impl Advertiser {
         );
     }
 
-    /// The requests to send at `now`: each registrar's addresses and the `REGISTER` for it.
+    /// The requests to send at `now`: each registrar's addresses and the `REGISTER` for it. A
+    /// registrar that holds the advertisement is asked for its next ticket well before its copy
+    /// expires: it makes the holder of a live copy wait about as long as the copy has left.
     pub fn due(&mut self, now: Instant) -> Vec<(PeerId, Vec<Multiaddr>, Vec<u8>)> {
         let mut busy = [0usize; BUCKETS];
         let mut ask = Vec::new();
         for (peer, registrar) in &mut self.registrars {
+            if registrar.held.is_some_and(|until| until <= now) {
+                registrar.held = None;
+            }
             match &registrar.state {
-                State::Held { until } | State::Resting { until } if *until <= now => {
-                    registrar.state = State::Idle;
-                }
+                State::Resting { until } if *until <= now => registrar.state = State::Idle,
                 State::Waiting { until, ticket } if *until <= now => {
                     registrar.ticket = Some(ticket.clone());
                     registrar.state = State::Idle;
-                    ask.push(*peer);
-                    busy[registrar.bucket] += 1;
                 }
-                State::Asked | State::Waiting { .. } | State::Held { .. } => {
-                    busy[registrar.bucket] += 1;
-                }
-                State::Idle | State::Resting { .. } => {}
+                _ => {}
+            }
+            let idle = matches!(registrar.state, State::Idle);
+            if idle && (registrar.held.is_some() || registrar.ticket.is_some()) {
+                ask.push(*peer);
+            }
+            if registrar.held.is_some()
+                || registrar.ticket.is_some()
+                || matches!(registrar.state, State::Asked | State::Waiting { .. })
+            {
+                busy[registrar.bucket] += 1;
             }
         }
         for (peer, registrar) in &self.registrars {
             if matches!(registrar.state, State::Idle)
                 && registrar.ticket.is_none()
+                && registrar.held.is_none()
                 && busy[registrar.bucket] < REGISTRARS_PER_BUCKET
             {
                 busy[registrar.bucket] += 1;
@@ -524,12 +568,14 @@ impl Advertiser {
     pub fn next(&self) -> Option<Instant> {
         self.registrars
             .values()
-            .filter_map(|registrar| match &registrar.state {
-                State::Waiting { until, .. } | State::Held { until } | State::Resting { until } => {
-                    Some(*until)
-                }
-                State::Idle | State::Asked => None,
+            .flat_map(|registrar| {
+                let state = match &registrar.state {
+                    State::Waiting { until, .. } | State::Resting { until } => Some(*until),
+                    State::Idle | State::Asked => None,
+                };
+                [state, registrar.held]
             })
+            .flatten()
             .min()
     }
 
@@ -554,9 +600,19 @@ impl Advertiser {
         registrar.failures = 0;
         registrar.state = match reply.verdict {
             Some(Verdict::Confirmed) => {
+                // Confirmed again within moments: this registrar makes no holder wait.
+                let at_once = registrar
+                    .held
+                    .is_some_and(|until| until + 5 * RENEWAL_DELAY > now + AD_LIFETIME);
                 registrar.waits = 0;
-                State::Held {
-                    until: now + AD_LIFETIME,
+                registrar.held = Some(now + AD_LIFETIME);
+                State::Resting {
+                    until: now
+                        + if at_once {
+                            AD_LIFETIME / 2
+                        } else {
+                            RENEWAL_DELAY
+                        },
                 }
             }
             Some(Verdict::Wait { ticket, wait }) if registrar.waits < MAX_WAITS => {
@@ -573,17 +629,17 @@ impl Advertiser {
                 }
             }
         };
-        for (closer, addrs) in &reply.closer {
+        for (closer, addrs) in reply.closer.iter().take(MAX_NAMED_PER_REPLY) {
             self.learn(*closer, addrs, false);
         }
     }
 
-    /// How many registrars hold the advertisement.
+    /// How many registrars hold the advertisement at `now`.
     #[must_use]
-    pub fn held(&self) -> usize {
+    pub fn held(&self, now: Instant) -> usize {
         self.registrars
             .values()
-            .filter(|registrar| matches!(registrar.state, State::Held { .. }))
+            .filter(|registrar| registrar.held.is_some_and(|until| until > now))
             .count()
     }
 }
@@ -632,6 +688,7 @@ mod tests {
             provider(&advert, SERVICE),
             Some(Provider {
                 peer: key.public().to_peer_id(),
+                seq_no: 7,
                 addrs: addrs.to_vec(),
                 data: b"abcd".to_vec(),
             })
@@ -714,7 +771,7 @@ mod tests {
     }
 
     #[test]
-    fn a_registrar_is_asked_again_once_its_copy_expires() {
+    fn a_held_advertisement_is_renewed_before_it_expires() {
         let registrar = peer();
         let mut advertiser = advertiser(&[(registrar, vec![addr("/ip4/203.0.113.1/tcp/1")])]);
         let start = Instant::now();
@@ -724,11 +781,72 @@ mod tests {
         assert!(advertiser.due(start).is_empty());
 
         advertiser.answered(registrar, Some(confirmed(vec![])), start);
-        assert_eq!(advertiser.held(), 1);
-        assert_eq!(advertiser.next(), Some(start + AD_LIFETIME));
-        assert!(advertiser.due(start + AD_LIFETIME / 2).is_empty());
-        assert_eq!(advertiser.due(start + AD_LIFETIME).len(), 1);
-        assert_eq!(advertiser.held(), 0);
+        assert_eq!(advertiser.held(start), 1);
+        assert_eq!(advertiser.next(), Some(start + RENEWAL_DELAY));
+        let probe = start + RENEWAL_DELAY;
+        assert_eq!(advertiser.due(probe).len(), 1);
+
+        let wait = Reply {
+            verdict: Some(Verdict::Wait {
+                ticket: b"ticket".to_vec(),
+                wait: AD_LIFETIME,
+            }),
+            ..Reply::default()
+        };
+        advertiser.answered(registrar, Some(wait), probe);
+        assert!(advertiser.due(start + AD_LIFETIME).is_empty());
+        assert_eq!(advertiser.held(start + AD_LIFETIME), 0);
+        let renewal = advertiser.due(probe + AD_LIFETIME);
+        assert_eq!(
+            renewal[0].2,
+            register(&service_key(SERVICE), b"advert", Some(b"ticket"))
+        );
+        advertiser.answered(registrar, Some(confirmed(vec![])), probe + AD_LIFETIME);
+        assert_eq!(advertiser.held(probe + AD_LIFETIME), 1);
+        assert_eq!(advertiser.due(probe + AD_LIFETIME + RENEWAL_DELAY).len(), 1);
+    }
+
+    #[test]
+    fn a_registrar_that_confirms_at_once_is_not_asked_every_moment() {
+        let registrar = peer();
+        let mut advertiser = advertiser(&[(registrar, vec![addr("/ip4/203.0.113.1/tcp/1")])]);
+        let start = Instant::now();
+        advertiser.due(start);
+        advertiser.answered(registrar, Some(confirmed(vec![])), start);
+        let probe = start + RENEWAL_DELAY;
+        assert_eq!(advertiser.due(probe).len(), 1);
+        advertiser.answered(registrar, Some(confirmed(vec![])), probe);
+        assert!(advertiser.due(probe + AD_LIFETIME / 4).is_empty());
+        assert_eq!(advertiser.due(probe + AD_LIFETIME / 2).len(), 1);
+    }
+
+    #[test]
+    fn one_reply_names_only_so_many_registrars_and_a_full_table_drops_a_failing_one() {
+        let bootstrap = peer();
+        let mut advertiser = advertiser(&[(bootstrap, vec![addr("/ip4/203.0.113.1/tcp/1")])]);
+        let start = Instant::now();
+        advertiser.due(start);
+        let named = |count: usize| -> Vec<Dial> {
+            (0..count)
+                .map(|_| (peer(), vec![addr("/ip4/203.0.113.2/tcp/2")]))
+                .collect()
+        };
+        advertiser.answered(bootstrap, Some(confirmed(named(40))), start);
+        assert_eq!(advertiser.registrars.len(), 1 + MAX_NAMED_PER_REPLY);
+
+        while advertiser.registrars.len() < MAX_REGISTRARS {
+            advertiser.learn(peer(), &[addr("/ip4/203.0.113.3/tcp/3")], false);
+        }
+        let newcomer = peer();
+        advertiser.learn(newcomer, &[addr("/ip4/203.0.113.4/tcp/4")], false);
+        assert!(!advertiser.registrars.contains_key(&newcomer));
+
+        let silent = advertiser.due(start).first().map(|asked| asked.0).unwrap();
+        advertiser.answered(silent, None, start);
+        advertiser.learn(newcomer, &[addr("/ip4/203.0.113.4/tcp/4")], false);
+        assert!(advertiser.registrars.contains_key(&newcomer));
+        assert!(!advertiser.registrars.contains_key(&silent));
+        assert_eq!(advertiser.registrars.len(), MAX_REGISTRARS);
     }
 
     #[test]
@@ -796,7 +914,7 @@ mod tests {
         );
         let start = Instant::now();
         advertiser.due(start);
-        let mut named: Vec<Dial> = vec![
+        let named: Vec<Dial> = vec![
             (local, vec![addr("/ip4/203.0.113.3/tcp/1")]),
             (peer(), vec![addr("/ip4/127.0.0.1/tcp/1")]),
             (peer(), vec![addr("/ip4/10.0.0.8/tcp/1")]),
@@ -810,11 +928,9 @@ mod tests {
         advertiser.answered(first, Some(confirmed(named.clone())), start);
         assert_eq!(advertiser.registrars.len(), 1);
 
-        named = (0..2 * MAX_REGISTRARS)
-            .map(|_| (peer(), vec![addr("/ip4/203.0.113.2/tcp/1"); 9]))
-            .collect();
-        advertiser.due(start + AD_LIFETIME);
-        advertiser.answered(first, Some(confirmed(named)), start + AD_LIFETIME);
+        for _ in 0..2 * MAX_REGISTRARS {
+            advertiser.learn(peer(), &vec![addr("/ip4/203.0.113.2/tcp/1"); 9], false);
+        }
         assert_eq!(advertiser.registrars.len(), MAX_REGISTRARS);
         assert!(
             advertiser
@@ -859,7 +975,8 @@ mod tests {
             assert!(
                 advertiser
                     .due(now + rest - Duration::from_secs(1))
-                    .is_empty()
+                    .iter()
+                    .all(|(peer, ..)| *peer != named)
             );
             now += rest;
         }
@@ -873,6 +990,21 @@ mod tests {
             advertiser.answered(bootstrap, None, now);
         }
         assert!(advertiser.registrars.contains_key(&bootstrap));
+    }
+
+    #[test]
+    fn a_named_registrar_is_dialled_only_as_a_bootstrap_peer() {
+        let bootstrap = peer();
+        let mut advertiser = advertiser(&[(bootstrap, vec![addr("/dns4/boot.example/tcp/1")])]);
+        let start = Instant::now();
+        assert_eq!(advertiser.due(start).len(), 1);
+        let named = vec![
+            (peer(), vec![addr("/dns4/inside.example/tcp/2")]),
+            (peer(), vec![addr("/ip4/10.0.0.1/tcp/2")]),
+            (peer(), vec![addr("/ip4/203.0.113.2/tcp/2")]),
+        ];
+        advertiser.answered(bootstrap, Some(confirmed(named)), start);
+        assert_eq!(advertiser.registrars.len(), 2);
     }
 
     #[test]
@@ -891,7 +1023,7 @@ mod tests {
     fn only_addresses_a_stranger_can_dial_are_public() {
         for public in [
             "/ip4/8.8.8.8/tcp/1",
-            "/dns4/a.example/tcp/1",
+            "/ip4/198.51.100.7/tcp/1",
             "/ip6/2001:db8::1/tcp/1",
         ] {
             assert!(is_public(&addr(public)), "{public}");
@@ -904,7 +1036,14 @@ mod tests {
             "/ip4/100.64.0.1/tcp/1",
             "/ip4/8.8.8.8/tcp/0",
             "/ip4/8.8.8.8/udp/1",
+            "/ip4/198.18.0.1/tcp/1",
+            "/ip4/192.0.0.8/tcp/1",
+            "/ip4/240.0.0.1/tcp/1",
+            "/dns4/a.example/tcp/1",
             "/ip6/::ffff:10.0.0.1/tcp/1",
+            "/ip6/::10.0.0.1/tcp/1",
+            "/ip6/64:ff9b::a00:1/tcp/1",
+            "/ip6/2002:a00:1::1/tcp/1",
             "/ip6/fe80::1/tcp/1",
         ] {
             assert!(!is_public(&addr(private)), "{private}");

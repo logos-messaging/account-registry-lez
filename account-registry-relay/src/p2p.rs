@@ -277,7 +277,10 @@ async fn run(p2p: P2p, jobs: SyncSender<Submission>) -> Result<(), String> {
                     if let (Some(advertiser), Some((peer, reply))) =
                         (advertiser.as_mut(), registrar_answer(event))
                     {
-                        advertiser.answered(peer, reply, Instant::now());
+                        if let Err(error) = &reply {
+                            eprintln!("discovery: registrar {peer} gave no answer: {error}");
+                        }
+                        advertiser.answered(peer, reply.ok(), Instant::now());
                         wake.as_mut().reset(tokio::time::Instant::now());
                     }
                 }
@@ -304,8 +307,8 @@ async fn run(p2p: P2p, jobs: SyncSender<Submission>) -> Result<(), String> {
                         .discovery
                         .send_request_with_addresses(&peer, request, addrs);
                 }
-                if advertiser.held() != held {
-                    held = advertiser.held();
+                if advertiser.held(now) != held {
+                    held = advertiser.held(now);
                     eprintln!("discovery: {held} registrars hold the relay's advertisement");
                     metrics.registrars.set(i64::try_from(held).unwrap_or(i64::MAX));
                 }
@@ -357,17 +360,20 @@ fn advertise(
     ))
 }
 
-/// The registrar and what it answered, from a discovery `event` that ends a request.
+/// The registrar and what it answered, or why it gave no answer, from a discovery `event` that
+/// ends a request.
 fn registrar_answer(
     event: request_response::Event<Vec<u8>, Vec<u8>>,
-) -> Option<(PeerId, Option<Reply>)> {
+) -> Option<(PeerId, Result<Reply, String>)> {
     match event {
         request_response::Event::Message {
             peer,
             message: request_response::Message::Response { response, .. },
             ..
-        } => Some((peer, Reply::decode(&response).ok())),
-        request_response::Event::OutboundFailure { peer, .. } => Some((peer, None)),
+        } => Some((peer, Reply::decode(&response))),
+        request_response::Event::OutboundFailure { peer, error, .. } => {
+            Some((peer, Err(error.to_string())))
+        }
         _ => None,
     }
 }
@@ -402,6 +408,8 @@ fn swarm(
             noise::Config::new,
             libp2p_mplex::Config::default,
         )
+        .map_err(|error| error.to_string())?
+        .with_dns()
         .map_err(|error| error.to_string())?
         .with_behaviour(|_| Behaviour {
             relay,
@@ -490,15 +498,23 @@ pub fn lookup(bootstrap: &[Dial]) -> Result<Vec<Provider>, String> {
                 continue;
             };
             open -= 1;
-            let Some(reply) = reply else { continue };
+            let Ok(reply) = reply else { continue };
             for provider in reply
                 .ads
                 .iter()
                 .filter_map(|advert| discovery::provider(advert, PROTOCOL))
             {
-                found.insert(provider.peer, provider);
+                if found
+                    .get(&provider.peer)
+                    .is_none_or(|known| known.seq_no <= provider.seq_no)
+                {
+                    found.insert(provider.peer, provider);
+                }
             }
-            queue.extend(reply.closer);
+            queue.extend(reply.closer.into_iter().filter_map(|(peer, addrs)| {
+                let addrs: Vec<_> = addrs.into_iter().filter(discovery::is_tcp).collect();
+                (!addrs.is_empty()).then_some((peer, addrs))
+            }));
         }
     })
 }
@@ -671,6 +687,7 @@ mod tests {
                     found,
                     vec![Provider {
                         peer,
+                        seq_no: found[0].seq_no,
                         addrs: vec![reached],
                         data: b"data".to_vec(),
                     }]

@@ -7,11 +7,12 @@
 //! ```
 //!
 //! With `--discover` it finds the relay itself, on libp2p service discovery: the relays for this
-//! registry advertised on the DHT the bootstrap peers are on, asked one after another until one
-//! accepts.
+//! registry that serve anyone, advertised on the DHT the bootstrap peers are on, asked one after
+//! another until one accepts.
 //!
 //! `SEQUENCER_URL` and `ACCOUNT_REGISTRY_PROGRAM` name the registry, as for the CLI;
-//! `ACCOUNT_RELAY_TOKEN`, if set, is sent as `token` credentials.
+//! `ACCOUNT_RELAY_TOKEN`, if set, is sent as `token` credentials to the relay named. A relay
+//! only discovered is anyone's, so it is never sent the token.
 
 use std::time::Duration;
 
@@ -49,13 +50,18 @@ fn main() {
         .prepare_append(&addr_of_account, &log)
         .expect("a new account");
 
-    let auth = std::env::var("ACCOUNT_RELAY_TOKEN").map_or_else(
-        |_| RelayAuth::default(),
-        |token| RelayAuth {
+    let discover = args.first().map(String::as_str) == Some("--discover");
+    let auth = match std::env::var("ACCOUNT_RELAY_TOKEN") {
+        Ok(token) if !discover => RelayAuth {
             kind: "token".into(),
             payload: token,
         },
-    );
+        Ok(_) => {
+            println!("ACCOUNT_RELAY_TOKEN is not sent to a discovered relay");
+            RelayAuth::default()
+        }
+        Err(_) => RelayAuth::default(),
+    };
     let request = RelayRequest::new(&addr_of_account, &log, auth);
     println!("Addr: {addr_of_account}");
     let relays = relays(&args, &program, &request.auth.kind);
