@@ -46,6 +46,8 @@ pub struct Metrics {
     pub last_day: Gauge,
     /// Open libp2p connections.
     pub connections: Gauge,
+    /// Registrars holding the relay's advertisement on libp2p service discovery.
+    pub registrars: Gauge,
 }
 
 impl Metrics {
@@ -66,6 +68,7 @@ impl Metrics {
             last_hour: Gauge::default(),
             last_day: Gauge::default(),
             connections: Gauge::default(),
+            registrars: Gauge::default(),
         };
         registry.register(
             "build",
@@ -126,6 +129,11 @@ impl Metrics {
             "p2p_connections",
             "Open libp2p connections",
             metrics.connections.clone(),
+        );
+        registry.register(
+            "discovery_registrars",
+            "Registrars holding the relay's advertisement on libp2p service discovery",
+            metrics.registrars.clone(),
         );
         Self {
             registry,

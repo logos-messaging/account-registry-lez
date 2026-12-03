@@ -168,6 +168,23 @@ Credentials are pluggable; the open and shared-token schemes here are placeholde
 network. With `--metrics`, it serves Prometheus metrics on `/metrics`: submissions and refusals by
 reason, writes, fees spent, the payer's balance, and how long writes take to land.
 
+### Discovery
+
+Given `--bootstrap` peers, a relay advertises itself on libp2p service discovery, on the DHT those
+peers are part of, the way RLN membership allocators do. The service is the relay's protocol,
+`/logos/accounts/relay/1.0.0`, and its data names the registry the relay publishes to and the
+credentials it takes, so a client that knows only its registry finds a relay for it:
+`libp2p_module`'s `discoLookup` returns the relays advertised, and
+`account_registry_client::relay::candidates` picks those for a registry out of them. The relay
+keeps its advertisement registered with the DHT's registrars, which hold one for 15 minutes,
+and reports how many hold it as `account_relay_discovery_registrars`. A bootstrap peer may be
+given by DNS name.
+
+`--advertise-addr` gives the addresses clients reach the relay on; without it the relay advertises
+the public addresses it listens on, and in a container it has none. Discovery only finds a relay:
+a client still decides which relays it trusts with its credentials, and a relay's own reply says
+whether it serves an account.
+
 ```sh
 # a LEZ v0.4 sequencer, the registry deployed there, and the relay's funded payer
 export SEQUENCER_URL=<url> ACCOUNT_REGISTRY_PROGRAM=<program account> ACCOUNT_REGISTRY_PAYER=<key>
@@ -176,6 +193,10 @@ cargo run -p account-registry-relay -- --p2p /ip4/0.0.0.0/tcp/9010 --metrics 127
 
 # a client with no funds
 cargo run -p account-registry-relay --example relay_publish -- <peer id> /ip4/127.0.0.1/tcp/9010
+
+# the same, advertised and found: <bootstrap> is a peer of the DHT, /…/p2p/<peer id>
+cargo run -p account-registry-relay -- --bootstrap <bootstrap> --advertise-addr /ip4/<public ip>/tcp/9010
+cargo run -p account-registry-relay --example relay_publish -- --discover <bootstrap>
 ```
 
 `account-registry-relay/compose.yaml` runs the relay against a LEZ v0.4 sequencer; the public
@@ -189,6 +210,8 @@ cp .env.example .env   # set SEQUENCER_URL, ACCOUNT_REGISTRY_PROGRAM and ACCOUNT
 docker compose up -d
 docker compose logs relay | grep peer   # the peer id clients dial
 ```
+
+Set `ACCOUNT_RELAY_BOOTSTRAP` and `ACCOUNT_RELAY_ADVERTISE_ADDRS` there to have it advertised.
 
 The same compose file runs Prometheus, scraping the relay every 15 s and keeping 30 days, and
 Grafana on `127.0.0.1:3000` (`GRAFANA_PORT`), logging in as `admin`/`admin` unless

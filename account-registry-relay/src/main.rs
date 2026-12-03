@@ -3,12 +3,15 @@
 
 use std::{path::PathBuf, process::ExitCode, sync::Arc, sync::mpsc, thread};
 
-use account_registry_client::{AccountId, PublicAccountSecret, Registry, Zone, signer_id};
+use account_registry_client::{
+    AccountId, PublicAccountSecret, Registry, Zone, relay::service_data, signer_id,
+};
 use account_registry_relay::{
     auth::{Auth, Open, Scheme, SharedToken},
+    discovery,
     ledger::Ledger,
     metrics::{self, Metrics},
-    p2p::{self, P2p},
+    p2p::{self, Discovery, P2p},
     relay::{Policy, QUEUE, Relay},
     transport::Transport,
 };
@@ -41,6 +44,17 @@ struct Args {
         default_value = "/ip4/0.0.0.0/tcp/9010"
     )]
     p2p: libp2p::Multiaddr,
+
+    /// Advertise the relay on libp2p service discovery, so clients find it by its registry:
+    /// peers of the DHT to advertise on, each a multiaddr ending in /p2p/<peer id>, separated
+    /// by commas. Unset, the relay is not advertised.
+    #[arg(long, env = "ACCOUNT_RELAY_BOOTSTRAP", value_delimiter = ',')]
+    bootstrap: Vec<libp2p::Multiaddr>,
+
+    /// The addresses clients reach the relay on, as advertised, separated by commas. Unset,
+    /// the public addresses the relay listens on.
+    #[arg(long, env = "ACCOUNT_RELAY_ADVERTISE_ADDRS", value_delimiter = ',')]
+    advertise_addr: Vec<libp2p::Multiaddr>,
 
     /// Serve Prometheus metrics on this address, at /metrics, e.g. 0.0.0.0:9464.
     #[arg(long, env = "ACCOUNT_RELAY_METRICS")]
@@ -139,8 +153,17 @@ fn run(args: Args) -> Result<(), String> {
     }
 
     let key = p2p::identity(&args.state).map_err(|error| error.to_string())?;
-    let transports: Vec<Box<dyn Transport>> =
-        vec![Box::new(P2p::new(key, args.p2p, metrics.clone()))];
+    let mut p2p = P2p::new(key, args.p2p, metrics.clone());
+    let bootstrap = bootstrap_peers(&args.bootstrap)?;
+    let advertised = advertised_addrs(args.advertise_addr)?;
+    if !bootstrap.is_empty() {
+        p2p = p2p.with_discovery(Discovery {
+            bootstrap,
+            addrs: advertised,
+            data: service_data(&args.program, &auth.kinds()).map_err(|error| error.to_string())?,
+        });
+    }
+    let transports: Vec<Box<dyn Transport>> = vec![Box::new(p2p)];
 
     let (jobs, queue) = mpsc::sync_channel(QUEUE);
     for transport in transports {
@@ -167,6 +190,37 @@ fn scheme(kind: AuthKind) -> Result<Box<dyn Scheme>, String> {
             Ok(token) if !token.is_empty() => Ok(Box::new(SharedToken(token))),
             _ => Err("--auth token needs ACCOUNT_RELAY_TOKEN".into()),
         },
+    }
+}
+
+/// The bootstrap peers in `addrs`, one entry a peer with every address given for it. An empty
+/// address is none, as an unset variable arrives from compose.
+fn bootstrap_peers(addrs: &[libp2p::Multiaddr]) -> Result<Vec<discovery::Dial>, String> {
+    let mut peers: Vec<discovery::Dial> = Vec::new();
+    for addr in addrs.iter().filter(|addr| !addr.is_empty()) {
+        let (peer, addr) =
+            discovery::peer_address(addr).map_err(|error| format!("--bootstrap: {error}"))?;
+        if !discovery::is_tcp(&addr) {
+            return Err(format!(
+                "--bootstrap: {addr} is not an IP or DNS address with a TCP port"
+            ));
+        }
+        match peers.iter_mut().find(|(known, _)| *known == peer) {
+            Some((_, known)) => known.push(addr),
+            None => peers.push((peer, vec![addr])),
+        }
+    }
+    Ok(peers)
+}
+
+/// The addresses to advertise among `addrs`, each one a client can dial over TCP.
+fn advertised_addrs(addrs: Vec<libp2p::Multiaddr>) -> Result<Vec<libp2p::Multiaddr>, String> {
+    let addrs: Vec<_> = addrs.into_iter().filter(|addr| !addr.is_empty()).collect();
+    match addrs.iter().find(|addr| !discovery::is_tcp(addr)) {
+        Some(addr) => Err(format!(
+            "--advertise-addr: {addr} is not an IP or DNS address with a TCP port"
+        )),
+        None => Ok(addrs),
     }
 }
 
